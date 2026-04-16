@@ -59,7 +59,13 @@ export type WebviewToExtension =
   | { type: 'deleteAccount'; accountId: string }
   | { type: 'authenticate'; accountId: string }
   | { type: 'saveSettings'; settings: GlobalSettings }
+  | { type: 'clearLogs' }
   | { type: 'ready' };
+
+// Messages sent from WebView → Extension (additions)
+// (clearLogs is added here; base type union extended below)
+export type WebviewToExtensionExtra =
+  | { type: 'clearLogs' };
 
 // Messages sent from Extension → WebView
 export type ExtensionToWebview =
@@ -67,4 +73,6 @@ export type ExtensionToWebview =
   | { type: 'accountUpdated'; account: Account }
   | { type: 'allUpdated'; data: Database }
   | { type: 'error'; accountId: string; message: string }
-  | { type: 'authStatus'; accountId: string; status: 'waiting_email' | 'got_link' | 'authenticated' | 'failed'; message?: string };
+  | { type: 'authStatus'; accountId: string; status: 'waiting_email' | 'got_link' | 'authenticated' | 'failed'; message?: string }
+  | { type: 'log'; entry: import('./services/logService').LogEntry }
+  | { type: 'logsInit'; entries: import('./services/logService').LogEntry[] };

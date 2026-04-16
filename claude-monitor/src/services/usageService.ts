@@ -2,6 +2,7 @@ import fetch from 'node-fetch';
 import * as cheerio from 'cheerio';
 import { Account, UsageData, UsagePeriod } from '../types';
 import { ClaudeAuthService } from './claudeAuthService';
+import { LogService } from './logService';
 
 interface RawApiUsage {
   daily_message_count?: number;
@@ -28,19 +29,14 @@ export class UsageService {
   private makeHeaders(cookiesJson: string): Record<string, string> {
     return {
       Cookie: this.authService.buildCookieHeader(cookiesJson),
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
       Accept: 'application/json, text/html, */*',
       'Accept-Language': 'en-US,en;q=0.9',
       Referer: 'https://claude.ai/',
     };
   }
 
-  private buildUsagePeriod(
-    used: number,
-    limit: number,
-    resetAt: string
-  ): UsagePeriod {
+  private buildUsagePeriod(used: number, limit: number, resetAt: string): UsagePeriod {
     const percentUsed = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
     return { used, limit, resetAt, percentUsed };
   }
@@ -52,13 +48,12 @@ export class UsageService {
     return d.toISOString();
   }
 
-  /**
-   * Attempt to fetch usage via known internal API endpoints.
-   */
-  private async fetchViaApi(cookiesJson: string): Promise<UsageData | null> {
+  private async fetchViaApi(
+    cookiesJson: string,
+    log: LogService,
+    ctx: { accountId?: string; accountName?: string }
+  ): Promise<UsageData | null> {
     const headers = this.makeHeaders(cookiesJson);
-
-    // Try multiple possible endpoints
     const endpoints = [
       'https://claude.ai/api/account',
       'https://claude.ai/api/usage_limits',
@@ -67,70 +62,80 @@ export class UsageService {
     ];
 
     for (const url of endpoints) {
+      const t0 = Date.now();
+      log.nav(url, { method: 'GET', cookiesSent: JSON.parse(cookiesJson).length }, ctx);
       try {
         const res = await fetch(url, { headers });
-        if (res.status === 401 || res.status === 403) return null; // session invalid
-        if (!res.ok) continue;
+        const dur = Date.now() - t0;
+        log.nav(url, {
+          method: 'GET',
+          status: res.status,
+          statusText: res.statusText,
+          durationMs: dur,
+          responseSize: parseInt(res.headers.get('content-length') ?? '0', 10) || undefined,
+        }, ctx);
 
-        const data = (await res.json()) as RawApiUsage;
+        if (res.status === 401 || res.status === 403) {
+          log.warn('usage', `Session rejected by ${url} (${res.status})`, ctx);
+          return null;
+        }
+        if (!res.ok) {
+          log.debug('usage', `${url} returned ${res.status} — trying next`, ctx);
+          continue;
+        }
+
+        const text = await res.text();
+        log.debug('usage', `Response from ${url}: ${text.substring(0, 200)}${text.length > 200 ? '…' : ''}`, ctx);
+
+        let data: RawApiUsage;
+        try {
+          data = JSON.parse(text) as RawApiUsage;
+        } catch {
+          log.warn('usage', `Non-JSON response from ${url}`, ctx);
+          continue;
+        }
+
         const usage = this.normalizeApiResponse(data);
-        if (usage) return usage;
-      } catch {
-        // try next
+        if (usage) {
+          log.success('usage', `Usage data from API (${url}): daily ${usage.daily.used}/${usage.daily.limit}, weekly ${usage.weekly.used}/${usage.weekly.limit}`, ctx);
+          return usage;
+        }
+        log.debug('usage', `Response from ${url} had no recognisable usage fields`, ctx);
+      } catch (err) {
+        log.warn('usage', `Request to ${url} failed: ${err instanceof Error ? err.message : String(err)}`, ctx);
       }
     }
-
     return null;
   }
 
   private normalizeApiResponse(data: RawApiUsage): UsageData | null {
-    // Try flat structure
-    if (
-      typeof data.daily_message_count === 'number' ||
-      typeof data.weekly_message_count === 'number'
-    ) {
-      const daily = this.buildUsagePeriod(
-        data.daily_message_count ?? 0,
-        data.daily_message_limit ?? -1,
-        data.daily_reset_at ?? this.defaultResetAt(1)
-      );
-      const weekly = this.buildUsagePeriod(
-        data.weekly_message_count ?? 0,
-        data.weekly_message_limit ?? -1,
-        data.weekly_reset_at ?? this.defaultResetAt(7)
-      );
-      const plan = data.plan ?? data.subscription?.plan ?? 'Unknown';
-      return { daily, weekly, plan, lastUpdated: new Date().toISOString() };
+    if (typeof data.daily_message_count === 'number' || typeof data.weekly_message_count === 'number') {
+      return {
+        daily: this.buildUsagePeriod(data.daily_message_count ?? 0, data.daily_message_limit ?? -1, data.daily_reset_at ?? this.defaultResetAt(1)),
+        weekly: this.buildUsagePeriod(data.weekly_message_count ?? 0, data.weekly_message_limit ?? -1, data.weekly_reset_at ?? this.defaultResetAt(7)),
+        plan: data.plan ?? data.subscription?.plan ?? 'Unknown',
+        lastUpdated: new Date().toISOString(),
+      };
     }
-
-    // Try nested limits structure
     if (data.limits) {
       const d = data.limits.daily ?? {};
       const w = data.limits.weekly ?? {};
-      const daily = this.buildUsagePeriod(
-        d.used ?? 0,
-        d.limit ?? -1,
-        d.reset_at ?? this.defaultResetAt(1)
-      );
-      const weekly = this.buildUsagePeriod(
-        w.used ?? 0,
-        w.limit ?? -1,
-        w.reset_at ?? this.defaultResetAt(7)
-      );
-      const plan = data.plan ?? 'Unknown';
-      return { daily, weekly, plan, lastUpdated: new Date().toISOString() };
+      return {
+        daily: this.buildUsagePeriod(d.used ?? 0, d.limit ?? -1, d.reset_at ?? this.defaultResetAt(1)),
+        weekly: this.buildUsagePeriod(w.used ?? 0, w.limit ?? -1, w.reset_at ?? this.defaultResetAt(7)),
+        plan: data.plan ?? 'Unknown',
+        lastUpdated: new Date().toISOString(),
+      };
     }
-
     return null;
   }
 
-  /**
-   * Scrape usage from the claude.ai settings page.
-   */
-  private async fetchViaHtmlScrape(cookiesJson: string): Promise<UsageData | null> {
-    const headers = this.makeHeaders(cookiesJson);
-    headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
-
+  private async fetchViaHtmlScrape(
+    cookiesJson: string,
+    log: LogService,
+    ctx: { accountId?: string; accountName?: string }
+  ): Promise<UsageData | null> {
+    const headers = { ...this.makeHeaders(cookiesJson), Accept: 'text/html,application/xhtml+xml,*/*' };
     const urls = [
       'https://claude.ai/settings',
       'https://claude.ai/settings/usage',
@@ -138,65 +143,63 @@ export class UsageService {
     ];
 
     for (const url of urls) {
+      const t0 = Date.now();
+      log.info('usage', `Falling back to HTML scrape: ${url}`, ctx);
+      log.nav(url, { method: 'GET', cookiesSent: JSON.parse(cookiesJson).length }, ctx);
       try {
         const res = await fetch(url, { headers });
-        if (res.status === 401 || res.status === 403) return null;
+        const dur = Date.now() - t0;
+        log.nav(url, { method: 'GET', status: res.status, statusText: res.statusText, durationMs: dur }, ctx);
+
+        if (res.status === 401 || res.status === 403) {
+          log.warn('usage', `Session rejected by ${url}`, ctx);
+          return null;
+        }
         if (!res.ok) continue;
 
         const html = await res.text();
-        const usage = this.parseHtmlUsage(html);
+        log.debug('usage', `Received ${html.length} bytes of HTML from ${url}`, ctx);
+        const usage = this.parseHtmlUsage(html, log, ctx);
         if (usage) return usage;
-      } catch {
-        // try next
+      } catch (err) {
+        log.warn('usage', `HTML scrape of ${url} failed: ${err instanceof Error ? err.message : String(err)}`, ctx);
       }
     }
     return null;
   }
 
-  private parseHtmlUsage(html: string): UsageData | null {
+  private parseHtmlUsage(html: string, log: LogService, ctx: { accountId?: string; accountName?: string }): UsageData | null {
     const $ = cheerio.load(html);
 
-    // Try to find Next.js embedded JSON data
-    const scriptData = this.extractNextJsData(html);
-    if (scriptData) return scriptData;
+    // Try Next.js embedded JSON
+    const scriptUsage = this.extractNextJsData(html, log, ctx);
+    if (scriptUsage) return scriptUsage;
 
-    // Try to parse usage text from common patterns
     let dailyUsed = 0, dailyLimit = -1;
     let weeklyUsed = 0, weeklyLimit = -1;
     let plan = 'Unknown';
 
-    // Look for "X of Y messages" patterns
     $('*').each((_: number, el: unknown) => {
       const text = $(el as Parameters<typeof $>[0]).text().trim();
-
-      // Plan detection
       if (/pro plan/i.test(text)) plan = 'Pro';
       else if (/free plan/i.test(text)) plan = 'Free';
       else if (/team plan/i.test(text)) plan = 'Team';
       else if (/claude pro/i.test(text)) plan = 'Pro';
 
-      // Usage patterns like "45 / 100 messages" or "45 of 100"
-      const match = text.match(/(\d+)\s*(?:\/|of)\s*(\d+)\s*messages?/i);
-      if (match) {
-        const used = parseInt(match[1], 10);
-        const limit = parseInt(match[2], 10);
+      const m = text.match(/(\d+)\s*(?:\/|of)\s*(\d+)\s*messages?/i);
+      if (m) {
+        const used = parseInt(m[1], 10);
+        const limit = parseInt(m[2], 10);
         if (!isNaN(used) && !isNaN(limit)) {
-          if (text.toLowerCase().includes('daily') || text.toLowerCase().includes('today')) {
-            dailyUsed = used;
-            dailyLimit = limit;
-          } else if (text.toLowerCase().includes('week')) {
-            weeklyUsed = used;
-            weeklyLimit = limit;
-          } else {
-            // Assume daily if no label
-            dailyUsed = used;
-            dailyLimit = limit;
-          }
+          if (/daily|today/i.test(text)) { dailyUsed = used; dailyLimit = limit; }
+          else if (/week/i.test(text)) { weeklyUsed = used; weeklyLimit = limit; }
+          else { dailyUsed = used; dailyLimit = limit; }
         }
       }
     });
 
     if (dailyUsed > 0 || dailyLimit > 0 || weeklyUsed > 0 || weeklyLimit > 0) {
+      log.success('usage', `Scraped from HTML: daily ${dailyUsed}/${dailyLimit}, weekly ${weeklyUsed}/${weeklyLimit}`, ctx);
       return {
         daily: this.buildUsagePeriod(dailyUsed, dailyLimit, this.defaultResetAt(1)),
         weekly: this.buildUsagePeriod(weeklyUsed, weeklyLimit, this.defaultResetAt(7)),
@@ -204,70 +207,61 @@ export class UsageService {
         lastUpdated: new Date().toISOString(),
       };
     }
-
     return null;
   }
 
-  private extractNextJsData(html: string): UsageData | null {
+  private extractNextJsData(html: string, log: LogService, ctx: { accountId?: string; accountName?: string }): UsageData | null {
     try {
-      // Next.js embeds page props in __NEXT_DATA__ script tag
-      const match = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-      if (!match) return null;
-
-      const json = JSON.parse(match[1]);
+      const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+      if (!m) return null;
+      log.debug('usage', 'Found __NEXT_DATA__ — parsing embedded JSON...', ctx);
+      const json = JSON.parse(m[1]);
       const props = json?.props?.pageProps;
       if (!props) return null;
-
-      // Walk the props looking for usage data
-      const str = JSON.stringify(props);
-      const data = JSON.parse(str) as RawApiUsage;
-      return this.normalizeApiResponse(data);
+      return this.normalizeApiResponse(JSON.parse(JSON.stringify(props)) as RawApiUsage);
     } catch {
       return null;
     }
   }
 
-  /**
-   * Main entry: fetch usage for an account.
-   */
-  async fetchUsage(account: Account): Promise<UsageData> {
+  async fetchUsage(account: Account, log: LogService): Promise<UsageData> {
+    const ctx = { accountId: account.id, accountName: account.name };
+
     if (!account.sessionCookies) {
+      log.error('usage', 'No session cookies — authentication required', ctx);
       throw new Error('No session cookies — please authenticate first.');
     }
 
-    // Validate session first
-    const valid = await this.authService.isSessionValid(account.sessionCookies);
+    log.info('usage', `Checking session validity for ${account.email}...`, ctx);
+    const valid = await this.authService.isSessionValid(account.sessionCookies, log, ctx);
     if (!valid) {
+      log.error('usage', 'Session is expired or invalid', ctx);
       throw new Error('Session expired — please re-authenticate.');
     }
+    log.success('usage', 'Session is valid', ctx);
 
-    // Try API approach first
-    const apiUsage = await this.fetchViaApi(account.sessionCookies);
+    log.info('usage', 'Fetching usage via API endpoints...', ctx);
+    const apiUsage = await this.fetchViaApi(account.sessionCookies, log, ctx);
     if (apiUsage) return apiUsage;
 
-    // Fall back to HTML scraping
-    const htmlUsage = await this.fetchViaHtmlScrape(account.sessionCookies);
+    log.info('usage', 'API endpoints returned no data — falling back to HTML scraping...', ctx);
+    const htmlUsage = await this.fetchViaHtmlScrape(account.sessionCookies, log, ctx);
     if (htmlUsage) return htmlUsage;
 
-    // Return a placeholder indicating we couldn't get data
-    throw new Error(
-      'Could not retrieve usage data. The claude.ai API structure may have changed.'
-    );
+    log.error('usage', 'All data-fetch strategies failed', ctx);
+    throw new Error('Could not retrieve usage data. The claude.ai API structure may have changed.');
   }
 
-  /**
-   * Fetch account plan info.
-   */
-  async fetchAccountInfo(cookiesJson: string): Promise<{ plan?: string; email?: string }> {
-    const headers = this.makeHeaders(cookiesJson);
+  async fetchAccountInfo(cookiesJson: string, log: LogService, ctx: { accountId?: string; accountName?: string }): Promise<{ plan?: string; email?: string }> {
+    const url = 'https://claude.ai/api/account';
+    const t0 = Date.now();
+    log.nav(url, { method: 'GET' }, ctx);
     try {
-      const res = await fetch('https://claude.ai/api/account', { headers });
+      const res = await fetch(url, { headers: this.makeHeaders(cookiesJson) });
+      log.nav(url, { method: 'GET', status: res.status, durationMs: Date.now() - t0 }, ctx);
       if (!res.ok) return {};
-      const data = (await res.json()) as { plan?: string; email?: string; subscription?: { plan?: string } };
-      return {
-        plan: data.plan ?? data.subscription?.plan,
-        email: data.email,
-      };
+      const data = await res.json() as { plan?: string; email?: string; subscription?: { plan?: string } };
+      return { plan: data.plan ?? data.subscription?.plan, email: data.email };
     } catch {
       return {};
     }

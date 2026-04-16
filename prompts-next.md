@@ -4,3 +4,8 @@ create a vscode extension to monitor limits of my multiple anthoric claude accou
 add claudeignore.md file based on techstack of this project.
 add readme.md file based on scope anbd tech stack of this project.
 
+------------------------------------------------
+highlight current account used by "claude code's vscode extension".
+add buttons next to each accouns in dashboard => "switch to" to switch to selected account of "claude code's vscode extension".
+after authnetication also fetch and show plan of the account (free, pro, max, team etc.) with renewal date, show remainign days to reneval.
+------------------------------------------------
