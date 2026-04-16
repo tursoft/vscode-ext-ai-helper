@@ -1,6 +1,6 @@
 import fetch from 'node-fetch';
 import * as cheerio from 'cheerio';
-import { Account, UsageData, UsagePeriod } from '../types';
+import { Account, UsageData, UsagePeriod, PlanInfo } from '../types';
 import { ClaudeAuthService } from './claudeAuthService';
 import { LogService } from './logService';
 
@@ -265,5 +265,167 @@ export class UsageService {
     } catch {
       return {};
     }
+  }
+
+  // ── Plan / subscription info ──────────────────────────────────────────────
+
+  async fetchPlanInfo(account: Account, log: LogService): Promise<PlanInfo | null> {
+    if (!account.sessionCookies) return null;
+    const ctx = { accountId: account.id, accountName: account.name };
+    log.info('usage', `Fetching subscription / plan info for ${account.email}...`, ctx);
+
+    const endpoints = [
+      'https://claude.ai/api/subscription',
+      'https://claude.ai/api/billing',
+      'https://claude.ai/api/account',
+      'https://claude.ai/api/organizations/me',
+    ];
+
+    for (const url of endpoints) {
+      const t0 = Date.now();
+      log.nav(url, { method: 'GET' }, ctx);
+      try {
+        const res = await fetch(url, { headers: this.makeHeaders(account.sessionCookies) });
+        log.nav(url, { method: 'GET', status: res.status, durationMs: Date.now() - t0 }, ctx);
+        if (!res.ok) continue;
+        const text = await res.text();
+        const info = this.parsePlanFromJson(text, log, ctx);
+        if (info) return info;
+      } catch (e) {
+        log.warn('usage', `Plan endpoint ${url} failed: ${e instanceof Error ? e.message : String(e)}`, ctx);
+      }
+    }
+
+    // Fallback: scrape settings page
+    log.info('usage', 'Falling back to HTML scrape for plan info...', ctx);
+    return this.scrapePlanInfo(account.sessionCookies, log, ctx);
+  }
+
+  private parsePlanFromJson(text: string, log: LogService, ctx: { accountId?: string; accountName?: string }): PlanInfo | null {
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(text) as Record<string, unknown>; } catch { return null; }
+
+    // Flatten nested subscription/plan fields
+    type AnyObj = Record<string, unknown>;
+    const sub = (data.subscription ?? data.billing ?? data.plan_info ?? data) as AnyObj;
+
+    const planRaw = (
+      sub.plan_type ?? sub.planType ?? sub.plan ?? data.plan ?? data.subscription_type
+    ) as string | undefined;
+
+    if (!planRaw) return null;
+
+    const plan = this.normalisePlanName(String(planRaw));
+    const renewalDate = this.findDate(sub, ['current_period_end', 'renewal_date', 'next_billing_date', 'expires_at', 'renews_at']);
+    const billingPeriod = (sub.billing_period ?? sub.interval ?? sub.period) as string | undefined;
+    const price = (sub.price ?? sub.amount) as string | number | undefined;
+    const daysUntilRenewal = renewalDate ? this.calcDaysUntil(renewalDate) : undefined;
+
+    log.success('usage', `Plan detected: ${plan.displayName}${renewalDate ? `, renews ${renewalDate.substring(0,10)}` : ''}`, ctx);
+
+    return {
+      plan: plan.key,
+      displayName: plan.displayName,
+      renewalDate,
+      daysUntilRenewal,
+      billingPeriod: billingPeriod ? String(billingPeriod) : undefined,
+      price: price !== undefined ? String(price) : undefined,
+    };
+  }
+
+  private async scrapePlanInfo(
+    cookiesJson: string,
+    log: LogService,
+    ctx: { accountId?: string; accountName?: string }
+  ): Promise<PlanInfo | null> {
+    const headers = { ...this.makeHeaders(cookiesJson), Accept: 'text/html,*/*' };
+    const urls = ['https://claude.ai/settings', 'https://claude.ai/settings/billing'];
+
+    for (const url of urls) {
+      const t0 = Date.now();
+      log.nav(url, { method: 'GET' }, ctx);
+      try {
+        const res = await fetch(url, { headers });
+        log.nav(url, { method: 'GET', status: res.status, durationMs: Date.now() - t0 }, ctx);
+        if (!res.ok) continue;
+
+        const html = await res.text();
+        const info = this.parsePlanFromHtml(html, log, ctx);
+        if (info) return info;
+      } catch (e) {
+        log.warn('usage', `Plan scrape of ${url} failed: ${e instanceof Error ? e.message : String(e)}`, ctx);
+      }
+    }
+    return null;
+  }
+
+  private parsePlanFromHtml(html: string, log: LogService, ctx: { accountId?: string; accountName?: string }): PlanInfo | null {
+    // Try __NEXT_DATA__ first
+    const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (m) {
+      try {
+        const json = JSON.parse(m[1]) as Record<string, unknown>;
+        const info = this.parsePlanFromJson(JSON.stringify(json?.props ?? json), log, ctx);
+        if (info) return info;
+      } catch { /* continue */ }
+    }
+
+    const $ = cheerio.load(html);
+    let plan = 'Unknown';
+    let renewalDate: string | undefined;
+
+    $('*').each((_: number, el: unknown) => {
+      const text = $(el as Parameters<typeof $>[0]).text().trim();
+
+      // Plan name patterns
+      if (/claude\s+max/i.test(text)) plan = 'Max';
+      else if (/claude\s+pro/i.test(text)) plan = 'Pro';
+      else if (/claude\s+team/i.test(text)) plan = 'Team';
+      else if (/claude\s+free/i.test(text)) plan = 'Free';
+      else if (/claude\s+enterprise/i.test(text)) plan = 'Enterprise';
+
+      // Renewal date patterns like "renews Jan 15, 2025" or "next billing: 2025-01-15"
+      const dateMatch = text.match(/(?:renew[s]?|next billing|expires?|billing date)[:\s]+([A-Za-z]+ \d{1,2},? \d{4}|\d{4}-\d{2}-\d{2})/i);
+      if (dateMatch && !renewalDate) {
+        try {
+          const d = new Date(dateMatch[1]);
+          if (!isNaN(d.getTime())) renewalDate = d.toISOString();
+        } catch { /* skip */ }
+      }
+    });
+
+    if (plan !== 'Unknown') {
+      const normalized = this.normalisePlanName(plan);
+      const daysUntilRenewal = renewalDate ? this.calcDaysUntil(renewalDate) : undefined;
+      log.success('usage', `Plan from HTML: ${normalized.displayName}${renewalDate ? `, renewal ${renewalDate.substring(0,10)}` : ''}`, ctx);
+      return { plan: normalized.key, displayName: normalized.displayName, renewalDate, daysUntilRenewal };
+    }
+    return null;
+  }
+
+  private normalisePlanName(raw: string): { key: string; displayName: string } {
+    const r = raw.toLowerCase().replace(/[_-]/g, ' ').trim();
+    if (r.includes('max')) return { key: 'max', displayName: 'Claude Max' };
+    if (r.includes('team')) return { key: 'team', displayName: 'Claude Team' };
+    if (r.includes('enterprise')) return { key: 'enterprise', displayName: 'Claude Enterprise' };
+    if (r.includes('pro')) return { key: 'pro', displayName: 'Claude Pro' };
+    if (r.includes('free')) return { key: 'free', displayName: 'Claude Free' };
+    return { key: r, displayName: raw.charAt(0).toUpperCase() + raw.slice(1) };
+  }
+
+  private findDate(obj: Record<string, unknown>, keys: string[]): string | undefined {
+    for (const key of keys) {
+      const val = obj[key];
+      if (!val) continue;
+      const d = new Date(String(val));
+      if (!isNaN(d.getTime())) return d.toISOString();
+    }
+    return undefined;
+  }
+
+  private calcDaysUntil(isoDate: string): number {
+    const d = new Date(isoDate);
+    const now = new Date();
+    return Math.max(0, Math.ceil((d.getTime() - now.getTime()) / 86400000));
   }
 }
