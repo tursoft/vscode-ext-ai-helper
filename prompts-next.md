@@ -9,3 +9,9 @@ highlight current account used by "claude code's vscode extension".
 add buttons next to each accouns in dashboard => "switch to" to switch to selected account of "claude code's vscode extension".
 after authnetication also fetch and show plan of the account (free, pro, max, team etc.) with renewal date, show remainign days to reneval.
 ------------------------------------------------
+add dublicate button to accounts
+add "refresh all" button to dashboard
+
+------------------------------------------------
+reactor this extension to use react as a framework and refactor all code to completely switch to react.
+------------------------------------------------
